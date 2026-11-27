@@ -1,3 +1,8 @@
+> **本仓库是 Lunar-Grotto-Walker 项目的 Point-LIO 前端（GPL-2.0）。**
+> 上游基线、本地适配改动（Livox Mid360S 通路、自身点过滤、建图起始门控）、
+> 构建方式与跟上游更新的步骤，全部记在 [`UPSTREAM.md`](UPSTREAM.md)。
+> 主仓库通过 `deps.repos` 引用本仓库的固定 commit。
+
 # Point-LIO-ROS2 (with Unitree Unilidar L1/L2 support)
 ## Point-LIO: Robust High-Bandwidth Lidar-Inertial Odometry
 
