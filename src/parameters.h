@@ -1,3 +1,4 @@
+// [Lunar-Grotto-Walker] Modified Nov 2026 - see UPSTREAM.md (GPL-2.0 2(a) change notice).
 // #ifndef PARAM_H
 // #define PARAM_H
 #pragma once
@@ -19,6 +20,7 @@ extern double last_timestamp_lidar, last_timestamp_imu;
 extern int pcd_index;
 
 extern std::string lid_topic, imu_topic;
+extern std::string manipulation_topic;
 extern bool prop_at_freq_of_imu, check_satu, con_frame, cut_frame;
 extern bool use_imu_as_input, space_down_sample;
 extern bool extrinsic_est_en, publish_odometry_without_downsample;

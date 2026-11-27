@@ -1,3 +1,4 @@
+// [Lunar-Grotto-Walker] Modified Nov 2026 - see UPSTREAM.md (GPL-2.0 2(a) change notice).
 #include "parameters.h"
 
 bool odom_only;
@@ -31,6 +32,14 @@ bool runtime_pos_log, pcd_save_en, path_en, extrinsic_est_en = true;
 bool scan_pub_en, scan_body_pub_en;
 shared_ptr<Preprocess> p_pre;
 double time_lag_imu_to_lidar = 0.0;
+// Static self-filter (robot chassis / arm removal), base_link box + extrinsic.
+bool self_filter_en = false;
+std::vector<double> self_box_min, self_box_max, lidar_to_base;
+// Manipulation envelope: on-demand box for the deployed arm.
+bool self_manip_box_en = false;
+std::vector<double> self_manip_box_min, self_manip_box_max;
+double manip_timeout_s = 30.0;
+std::string manipulation_topic;
 
 void readParameters(shared_ptr<rclcpp::Node> &nh) {
     p_pre.reset(new Preprocess());
@@ -76,6 +85,20 @@ void readParameters(shared_ptr<rclcpp::Node> &nh) {
     nh->declare_parameter<double>("mapping.imu_meas_acc_cov", 0.1);
     nh->declare_parameter<double>("mapping.imu_meas_omg_cov", 0.1);
     nh->declare_parameter<double>("preprocess.blind", 1.0);
+    // Static self-filter (see Preprocess::set_self_filter). Box in base_link;
+    // lidar_to_base = [x, y, z (m), roll, pitch, yaw (deg)].
+    nh->declare_parameter<bool>("preprocess.self_filter_en", false);
+    nh->declare_parameter<std::vector<double>>("preprocess.self_box_min", {-0.35, -0.15, -0.17});
+    nh->declare_parameter<std::vector<double>>("preprocess.self_box_max", {0.35, 0.19, 0.40});
+    nh->declare_parameter<std::vector<double>>("preprocess.lidar_to_base", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+    // Manipulation envelope (arm deployed): same extrinsic, bigger box, toggled
+    // by `manipulation_topic` (std_msgs/Bool) with a self-releasing timeout.
+    nh->declare_parameter<bool>("preprocess.self_manip_box_en", false);
+    nh->declare_parameter<std::vector<double>>("preprocess.self_manip_box_min", {-0.35, -0.30, -0.37});
+    nh->declare_parameter<std::vector<double>>("preprocess.self_manip_box_max", {1.00, 0.30, 0.45});
+    nh->declare_parameter<double>("preprocess.manip_timeout_s", 30.0);
+    nh->declare_parameter<std::string>("manipulation_topic", "/manipulation_mode");
+    nh->declare_parameter<double>("preprocess.z_max", 1000.0);
     nh->declare_parameter<int>("preprocess.lidar_type", 1);
     nh->declare_parameter<int>("preprocess.scan_line", 16);
     nh->declare_parameter<int>("preprocess.scan_rate", 10);
@@ -136,6 +159,16 @@ void readParameters(shared_ptr<rclcpp::Node> &nh) {
     nh->get_parameter("mapping.imu_meas_acc_cov", imu_meas_acc_cov);
     nh->get_parameter("mapping.imu_meas_omg_cov", imu_meas_omg_cov);
     nh->get_parameter("preprocess.blind", p_pre->blind);
+    nh->get_parameter("preprocess.self_filter_en", self_filter_en);
+    nh->get_parameter("preprocess.self_box_min", self_box_min);
+    nh->get_parameter("preprocess.self_box_max", self_box_max);
+    nh->get_parameter("preprocess.lidar_to_base", lidar_to_base);
+    nh->get_parameter("preprocess.self_manip_box_en", self_manip_box_en);
+    nh->get_parameter("preprocess.self_manip_box_min", self_manip_box_min);
+    nh->get_parameter("preprocess.self_manip_box_max", self_manip_box_max);
+    nh->get_parameter("preprocess.manip_timeout_s", manip_timeout_s);
+    nh->get_parameter("manipulation_topic", manipulation_topic);
+    nh->get_parameter("preprocess.z_max", p_pre->z_max);
     nh->get_parameter("preprocess.lidar_type", lidar_type);
     nh->get_parameter("preprocess.scan_line", p_pre->N_SCANS);
     nh->get_parameter("preprocess.scan_rate", p_pre->SCAN_RATE);
@@ -153,5 +186,13 @@ void readParameters(shared_ptr<rclcpp::Node> &nh) {
     nh->get_parameter("runtime_pos_log_enable", runtime_pos_log);
     nh->get_parameter("pcd_save.pcd_save_en", pcd_save_en);
     nh->get_parameter("pcd_save.interval", pcd_save_interval);
+
+    // Must come last: they validate the arrays and cache the bounding radii.
+    p_pre->set_self_filter(self_filter_en, self_box_min, self_box_max, lidar_to_base);
+    p_pre->set_manip_box(self_manip_box_en, self_manip_box_min, self_manip_box_max,
+                         manip_timeout_s);
 }
+
+
+
 

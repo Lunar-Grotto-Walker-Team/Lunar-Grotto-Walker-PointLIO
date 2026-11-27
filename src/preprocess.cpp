@@ -1,10 +1,14 @@
+// [Lunar-Grotto-Walker] Modified Nov 2026 - see UPSTREAM.md (GPL-2.0 2(a) change notice).
 #include "preprocess.h"
+
+#include <algorithm>
+#include <cstdio>
 
 #define RETURN0     0x00
 #define RETURN0AND1 0x10
 
 Preprocess::Preprocess()
-        : lidar_type(AVIA), blind(0.01), point_filter_num(1) {
+        : lidar_type(AVIA), blind(0.01), point_filter_num(1), z_max(1000.0) {
     inf_bound = 10;
     N_SCANS = 6;
     SCAN_RATE = 10;
@@ -38,10 +42,167 @@ void Preprocess::set(bool feat_en, int lid_type, double bld, int pfilt_num) {
     point_filter_num = pfilt_num;
 }
 
-// void Preprocess::process(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg, PointCloudXYZI::Ptr &pcl_out) {
-//     avia_handler(msg);
-//     *pcl_out = pl_surf;
-// }
+void Preprocess::set_self_filter(bool en, const std::vector<double> &box_min,
+                                 const std::vector<double> &box_max,
+                                 const std::vector<double> &lidar_to_base) {
+    self_filter_en = false;
+
+    auto warn_off = [](const std::string &why) {
+        RCLCPP_WARN(rclcpp::get_logger("preprocess"),
+                    "self_filter disabled: %s", why.c_str());
+    };
+    if (lidar_to_base.size() != 6) {
+        char buf[160];
+        snprintf(buf, sizeof(buf),
+                 "expected 6 values for lidar_to_base, got %zu", lidar_to_base.size());
+        warn_off(buf);
+        return;
+    }
+
+    // The extrinsic is parsed even when the static box is off: the
+    // manipulation envelope reuses it (see set_manip_box).
+    for (int i = 0; i < 3; ++i) {
+        self_t[i] = static_cast<float>(lidar_to_base[i]);
+    }
+    const double d2r = M_PI / 180.0;
+    const double roll = lidar_to_base[3] * d2r;
+    const double pitch = lidar_to_base[4] * d2r;
+    const double yaw = lidar_to_base[5] * d2r;
+    const double cr = cos(roll), sr = sin(roll);
+    const double cp = cos(pitch), sp = sin(pitch);
+    const double cy = cos(yaw), sy = sin(yaw);
+    // R = Rz(yaw) * Ry(pitch) * Rx(roll), row-major.
+    self_R[0] = static_cast<float>(cy * cp);
+    self_R[1] = static_cast<float>(cy * sp * sr - sy * cr);
+    self_R[2] = static_cast<float>(cy * sp * cr + sy * sr);
+    self_R[3] = static_cast<float>(sy * cp);
+    self_R[4] = static_cast<float>(sy * sp * sr + cy * cr);
+    self_R[5] = static_cast<float>(sy * sp * cr - cy * sr);
+    self_R[6] = static_cast<float>(-sp);
+    self_R[7] = static_cast<float>(cp * sr);
+    self_R[8] = static_cast<float>(cp * cr);
+    self_extrinsic_ok = true;
+
+    if (!en) return;
+
+    if (box_min.size() != 3 || box_max.size() != 3) {
+        char buf[160];
+        snprintf(buf, sizeof(buf),
+                 "expected 3+3 values for box_min/box_max, got %zu/%zu",
+                 box_min.size(), box_max.size());
+        warn_off(buf);
+        return;
+    }
+    for (int i = 0; i < 3; ++i) {
+        self_box_min[i] = static_cast<float>(std::min(box_min[i], box_max[i]));
+        self_box_max[i] = static_cast<float>(std::max(box_min[i], box_max[i]));
+        if (!(self_box_max[i] > self_box_min[i])) {
+            warn_off("box has a non-positive extent on at least one axis");
+            return;
+        }
+    }
+
+    // R is orthonormal, so the lidar-frame range of a point equals its
+    // distance to the lidar origin in base_link: one cached radius rejects
+    // every point outside the box before the rotation is even applied.
+    const float r2_max = box_radius2(self_box_min, self_box_max, self_t);
+    self_r2_max_ = r2_max * 1.01f;  // small slack for float rounding
+    self_filter_en = true;
+
+    RCLCPP_INFO(rclcpp::get_logger("preprocess"),
+                "self_filter on: box x[%.2f,%.2f] y[%.2f,%.2f] z[%.2f,%.2f] (base_link), "
+                "lidar at (%.3f,%.3f,%.3f) rpy=(%.1f,%.1f,%.1f) deg, r_max=%.3f m",
+                self_box_min[0], self_box_max[0], self_box_min[1], self_box_max[1],
+                self_box_min[2], self_box_max[2], self_t[0], self_t[1], self_t[2],
+                lidar_to_base[3], lidar_to_base[4], lidar_to_base[5], sqrt(r2_max));
+}
+
+float Preprocess::box_radius2(const float *box_min, const float *box_max,
+                              const float *lidar_in_base) {
+    float r2_max = 0.f;
+    for (int corner = 0; corner < 8; ++corner) {
+        const float dx = ((corner & 1) ? box_max[0] : box_min[0]) - lidar_in_base[0];
+        const float dy = ((corner & 2) ? box_max[1] : box_min[1]) - lidar_in_base[1];
+        const float dz = ((corner & 4) ? box_max[2] : box_min[2]) - lidar_in_base[2];
+        r2_max = std::max(r2_max, dx * dx + dy * dy + dz * dz);
+    }
+    return r2_max;
+}
+
+void Preprocess::set_manip_box(bool en, const std::vector<double> &box_min,
+                               const std::vector<double> &box_max, double timeout_sec) {
+    manip_box_en = false;
+    manip_active = false;
+    if (!en) return;
+    if (!self_extrinsic_ok) {
+        RCLCPP_WARN(rclcpp::get_logger("preprocess"),
+                    "manip_box disabled: lidar_to_base was rejected, "
+                    "the box would be interpreted in the lidar frame");
+        return;
+    }
+
+    if (box_min.size() != 3 || box_max.size() != 3) {
+        RCLCPP_WARN(rclcpp::get_logger("preprocess"),
+                    "manip_box disabled: expected 3+3 values for min/max, got %zu/%zu",
+                    box_min.size(), box_max.size());
+        return;
+    }
+    for (int i = 0; i < 3; ++i) {
+        manip_box_min[i] = static_cast<float>(std::min(box_min[i], box_max[i]));
+        manip_box_max[i] = static_cast<float>(std::max(box_min[i], box_max[i]));
+        if (!(manip_box_max[i] > manip_box_min[i])) {
+            RCLCPP_WARN(rclcpp::get_logger("preprocess"),
+                        "manip_box disabled: non-positive extent on axis %d", i);
+            return;
+        }
+    }
+    manip_timeout_sec = std::max(0.0, timeout_sec);
+    manip_r2_max_ = box_radius2(manip_box_min, manip_box_max, self_t) * 1.01f;
+    manip_box_en = true;
+
+    RCLCPP_INFO(rclcpp::get_logger("preprocess"),
+                "manip_box ready (inactive): x[%.2f,%.2f] y[%.2f,%.2f] z[%.2f,%.2f] "
+                "(base_link), r_max=%.3f m, timeout=%.0f s",
+                manip_box_min[0], manip_box_max[0], manip_box_min[1], manip_box_max[1],
+                manip_box_min[2], manip_box_max[2], sqrt(manip_r2_max_ * 1.0f),
+                manip_timeout_sec);
+}
+
+void Preprocess::set_manip_active(bool active) {
+    if (!manip_box_en) {
+        static bool warned = false;
+        if (active && !warned) {
+            warned = true;
+            RCLCPP_WARN(rclcpp::get_logger("preprocess"),
+                        "manipulation mode requested but preprocess.self_manip_box_en is false");
+        }
+        return;
+    }
+    if (active != manip_active) {
+        RCLCPP_WARN(rclcpp::get_logger("preprocess"),
+                    "manipulation envelope %s (arm deployed: near-field returns dropped)",
+                    active ? "ON" : "OFF");
+    }
+    manip_active = active;
+    manip_last_active = std::chrono::steady_clock::now();
+}
+
+void Preprocess::check_manip_timeout() {
+    if (!manip_active || manip_timeout_sec <= 0.0) return;
+    const double age = std::chrono::duration<double>(
+                           std::chrono::steady_clock::now() - manip_last_active).count();
+    if (age > manip_timeout_sec) {
+        manip_active = false;
+        RCLCPP_WARN(rclcpp::get_logger("preprocess"),
+                    "manipulation envelope released by the %.0f s timeout "
+                    "(no /manipulation_mode update)", manip_timeout_sec);
+    }
+}
+
+void Preprocess::process(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg, PointCloudXYZI::Ptr &pcl_out) {
+    avia_handler(msg);
+    *pcl_out = pl_surf;
+}
 
 void Preprocess::process(const sensor_msgs::msg::PointCloud2::SharedPtr &msg, PointCloudXYZI::Ptr &pcl_out) {
     switch (time_unit) {
@@ -86,48 +247,77 @@ void Preprocess::process(const sensor_msgs::msg::PointCloud2::SharedPtr &msg, Po
     *pcl_out = pl_surf;
 }
 
-// void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg) {
-//     pl_surf.clear();
-//     pl_corn.clear();
-//     pl_full.clear();
-//     double t1 = omp_get_wtime();
-//     int plsize = msg->point_num;
+void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg) {
+    pl_surf.clear();
+    pl_corn.clear();
+    pl_full.clear();
+    double t1 = omp_get_wtime();
+    int plsize = msg->point_num;
 
-//     pl_corn.reserve(plsize);
-//     pl_surf.reserve(plsize);
-//     pl_full.resize(plsize);
+    pl_corn.reserve(plsize);
+    pl_surf.reserve(plsize);
+    pl_full.resize(plsize);
 
-//     uint valid_num = 0;
+    uint valid_num = 0;
+    self_removed = 0;
+    manip_removed = 0;
+    check_manip_timeout();
 
-//     for (uint i = 1; i < plsize; i++) {
-//         if ((msg->points[i].line < N_SCANS) &&
-//             ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00)) {
-//             valid_num++;
-//             if (valid_num % point_filter_num == 0) {
-//                 pl_full[i].x = msg->points[i].x;
-//                 pl_full[i].y = msg->points[i].y;
-//                 pl_full[i].z = msg->points[i].z;
-//                 pl_full[i].intensity = msg->points[i].reflectivity;
-//                 pl_full[i].curvature = msg->points[i].offset_time /
-//                                        float(1000000); // use curvature as time of each laser points, curvature unit: ms
+    for (uint i = 1; i < plsize; i++) {
+        if (msg->points[i].z > z_max) continue;  // height filter: drop points above z_max (lidar frame)
+        if ((msg->points[i].line < N_SCANS) &&
+            ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00)) {
+            valid_num++;
+            if (valid_num % point_filter_num == 0) {
+                pl_full[i].x = msg->points[i].x;
+                pl_full[i].y = msg->points[i].y;
+                pl_full[i].z = msg->points[i].z;
+                pl_full[i].intensity = msg->points[i].reflectivity;
+                pl_full[i].curvature = msg->points[i].offset_time /
+                                       float(1000000); // use curvature as time of each laser points, curvature unit: ms
 
-//                 if (i == 0) pl_full[i].curvature = fabs(pl_full[i].curvature) < 1.0 ? pl_full[i].curvature : 0.0;
-//                 else pl_full[i].curvature =
-//                              fabs(pl_full[i].curvature - pl_full[i - 1].curvature) < 1.0 ? pl_full[i].curvature :
-//                              pl_full[i - 1].curvature + 0.004166667f;
+                if (i == 0) pl_full[i].curvature = fabs(pl_full[i].curvature) < 1.0 ? pl_full[i].curvature : 0.0;
+                else pl_full[i].curvature =
+                             fabs(pl_full[i].curvature - pl_full[i - 1].curvature) < 1.0 ? pl_full[i].curvature :
+                             pl_full[i - 1].curvature + 0.004166667f;
 
-//                 if ((abs(pl_full[i].x - pl_full[i - 1].x) > 1e-7)
-//                     || (abs(pl_full[i].y - pl_full[i - 1].y) > 1e-7)
-//                     || (abs(pl_full[i].z - pl_full[i - 1].z) > 1e-7)
-//                        && (pl_full[i].x * pl_full[i].x + pl_full[i].y * pl_full[i].y + pl_full[i].z * pl_full[i].z >
-//                            (blind * blind))) {
-//                     pl_surf.push_back(pl_full[i]);
-//                 }
-//             }
-//         }
-//     }
+                // NOTE: 三项"与前一点不同"的判断必须整体括起来,否则 && 优先级高于 ||,
+                // blind 近距过滤退化成只在 z 变化且 x/y 完全不变时才生效(FAST-LIO2 原版是两个嵌套 if)。
+                if (((abs(pl_full[i].x - pl_full[i - 1].x) > 1e-7)
+                     || (abs(pl_full[i].y - pl_full[i - 1].y) > 1e-7)
+                     || (abs(pl_full[i].z - pl_full[i - 1].z) > 1e-7))
+                    && (pl_full[i].x * pl_full[i].x + pl_full[i].y * pl_full[i].y + pl_full[i].z * pl_full[i].z >
+                        (blind * blind))) {
+                    // Static self-filter (see set_self_filter). Applied here so
+                    // the chassis / arm returns never reach the map, the loop
+                    // closure or any keyframe.
+                    const float px = pl_full[i].x, py = pl_full[i].y, pz = pl_full[i].z;
+                    if (self_filter_en
+                        && in_box(px, py, pz, self_box_min, self_box_max, self_r2_max_)) {
+                        ++self_removed;
+                    } else if (manip_active
+                               && in_box(px, py, pz, manip_box_min, manip_box_max, manip_r2_max_)) {
+                        ++manip_removed;
+                    } else {
+                        pl_surf.push_back(pl_full[i]);
+                    }
+                }
+            }
+        }
+    }
 
-// }
+    if (self_filter_en) {
+        self_removed_total += self_removed;
+        manip_removed_total += manip_removed;
+        static rclcpp::Clock self_filter_log_clock(RCL_STEADY_TIME);
+        RCLCPP_INFO_THROTTLE(rclcpp::get_logger("preprocess"), self_filter_log_clock, 5000,
+                             "self_filter: dropped %d pts this frame (%d total), "
+                             "manip %s %d pts this frame (%d total), of %zu in / %zu out",
+                             self_removed, self_removed_total,
+                             manip_active ? "ON" : "off", manip_removed, manip_removed_total,
+                             static_cast<size_t>(plsize), pl_surf.points.size());
+    }
+}
 
 void Preprocess::oust64_handler(const sensor_msgs::msg::PointCloud2::SharedPtr &msg) {
     pl_surf.clear();

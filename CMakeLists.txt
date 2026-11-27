@@ -1,3 +1,4 @@
+# [Lunar-Grotto-Walker] Modified Nov 2026 - see UPSTREAM.md (GPL-2.0 2(a) change notice).
 cmake_minimum_required(VERSION 3.5)
 project(point_lio)
 
@@ -42,11 +43,14 @@ find_package(rclpy REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(pcl_ros REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(visualization_msgs REQUIRED)
-# find_package(livox_ros_driver2 REQUIRED)
+find_package(Boost REQUIRED COMPONENTS date_time)
+find_package(livox_ros_driver2 REQUIRED)
 
 find_package(Eigen3 REQUIRED)
 
@@ -75,11 +79,13 @@ ament_target_dependencies(pointlio_mapping
         geometry_msgs
         nav_msgs
         sensor_msgs
+        std_msgs
+        std_srvs
         pcl_ros
         pcl_conversions
         tf2_ros
         visualization_msgs
-        # livox_ros_driver2
+        livox_ros_driver2
 )
 target_link_libraries(pointlio_mapping ${PYTHON_LIBRARIES})
 target_include_directories(pointlio_mapping PRIVATE ${PYTHON_INCLUDE_DIRS})
@@ -105,7 +111,7 @@ ament_export_dependencies(rclcpp
   pcl_conversions
   tf2_ros
   visualization_msgs
-  # livox_ros_driver2
+  livox_ros_driver2
   Eigen3
 )
 

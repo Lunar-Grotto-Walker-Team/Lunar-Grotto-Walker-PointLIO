@@ -1,7 +1,8 @@
+// [Lunar-Grotto-Walker] Modified Nov 2026 - see UPSTREAM.md (GPL-2.0 2(a) change notice).
 #include <rclcpp/rclcpp.hpp>
 #include <pcl_conversions/pcl_conversions.h>
 #include <sensor_msgs/msg/point_cloud2.hpp>
-// #include <livox_ros_driver2/msg/custom_msg.hpp>
+#include <livox_ros_driver2/msg/custom_msg.hpp>
 
 using namespace std;
 
@@ -141,11 +142,56 @@ public:
 
     ~Preprocess();
 
-    // void process(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg, PointCloudXYZI::Ptr &pcl_out);
+    void process(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg, PointCloudXYZI::Ptr &pcl_out);
 
     void process(const sensor_msgs::msg::PointCloud2::SharedPtr &msg, PointCloudXYZI::Ptr &pcl_out);
 
     void set(bool feat_en, int lid_type, double bld, int pfilt_num);
+
+    /**
+     * @brief Enable the static self-filter: drop returns from the robot's own
+     *        chassis (and any arm pose that stays inside the box).
+     *
+     * The box is expressed in base_link; `lidar_to_base` is the rigid
+     * lidar -> base_link extrinsic (x, y, z in metres, roll, pitch, yaw in
+     * degrees).  The rotation is applied per point, which is the same work as
+     * transforming the points, but it keeps the output cloud in the lidar
+     * frame -- point_lio, the loop closure and everything downstream expect
+     * that.  Only points that already passed `blind` are tested, and a
+     * bounding-radius early-out skips almost all of them, so the cost is a
+     * handful of multiply-adds per frame.
+     */
+    void set_self_filter(bool en, const std::vector<double> &box_min,
+                         const std::vector<double> &box_max,
+                         const std::vector<double> &lidar_to_base);
+
+    /**
+     * @brief Configure the manipulation envelope: a second, larger box that is
+     *        only active while the arm is deployed.
+     *
+     * A static box big enough to cover a grasping reach would also swallow the
+     * real ground / low obstacles up to 1 m in front of the dog, so it must not
+     * be on by default.  While grasping the dog is stationary and not mapping
+     * anything it needs, so trading the near field for clean arm returns is
+     * fine -- and because the removal happens before point_lio, the keyframes
+     * written during the grasp are clean too (no ghosts survive in the map).
+     *
+     * `timeout_sec > 0` makes the envelope self-releasing: if no update
+     * arrives for that long it switches itself off, so a stuck "grasping"
+     * signal cannot leave the robot blind to near-field obstacles.
+     */
+    void set_manip_box(bool en, const std::vector<double> &box_min,
+                       const std::vector<double> &box_max, double timeout_sec);
+
+    /// Called from the ROS callback for /manipulation_mode.
+    void set_manip_active(bool active);
+
+    bool self_filter_en = false;
+    int self_removed = 0;        // points dropped in the last processed frame
+    int self_removed_total = 0;  // since startup
+    bool manip_active = false;   // manipulation envelope currently enabled
+    int manip_removed = 0;       // points dropped by it in the last frame
+    int manip_removed_total = 0;
 
     // sensor_msgs::msg::PointCloud2::ConstSharedPtr pointcloud;
     PointCloudXYZI pl_full, pl_corn, pl_surf;
@@ -154,12 +200,48 @@ public:
     float time_unit_scale;
     int lidar_type, point_filter_num, N_SCANS, SCAN_RATE, time_unit;
     double blind;
+    double z_max;        // upper bound on z (lidar frame); points with z > z_max are dropped
     bool given_offset_time;
     //ros::Publisher pub_full, pub_surf, pub_corn;
 
 
 private:
-    // void avia_handler(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg);
+    /// True when the lidar-frame point falls inside the given base_link box.
+    inline bool in_box(const float x, const float y, const float z,
+                       const float *box_min, const float *box_max,
+                       const float r2_max) const {
+        if (x * x + y * y + z * z > r2_max) return false;  // cannot be inside
+        const float bx = self_R[0] * x + self_R[1] * y + self_R[2] * z + self_t[0];
+        const float by = self_R[3] * x + self_R[4] * y + self_R[5] * z + self_t[1];
+        const float bz = self_R[6] * x + self_R[7] * y + self_R[8] * z + self_t[2];
+        return bx >= box_min[0] && bx <= box_max[0]
+            && by >= box_min[1] && by <= box_max[1]
+            && bz >= box_min[2] && bz <= box_max[2];
+    }
+
+    /// Squared distance from the lidar to the farthest corner of a box.
+    static float box_radius2(const float *box_min, const float *box_max,
+                             const float *lidar_in_base);
+
+    // Self-filter box (base_link) and the lidar -> base_link extrinsic.
+    float self_box_min[3] = {-1.f, -1.f, -1.f};
+    float self_box_max[3] = {1.f, 1.f, 1.f};
+    float self_R[9] = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
+    float self_t[3] = {0.f, 0.f, 0.f};
+    float self_r2_max_ = 0.f;  // squared distance lidar -> farthest box corner
+    bool self_extrinsic_ok = false;  // lidar -> base_link was parsed
+
+    // Manipulation envelope (same extrinsic, larger box, on demand).
+    bool manip_box_en = false;
+    float manip_box_min[3] = {-1.f, -1.f, -1.f};
+    float manip_box_max[3] = {1.f, 1.f, 1.f};
+    float manip_r2_max_ = 0.f;
+    double manip_timeout_sec = 0.0;
+    std::chrono::steady_clock::time_point manip_last_active{};
+    /// Disables the envelope when it has not been refreshed for too long.
+    void check_manip_timeout();
+
+    void avia_handler(const livox_ros_driver2::msg::CustomMsg::SharedPtr &msg);
 
     void oust64_handler(const sensor_msgs::msg::PointCloud2::SharedPtr &msg);
 

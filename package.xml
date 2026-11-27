@@ -1,4 +1,5 @@
 <?xml version="1.0"?>
+<!-- [Lunar-Grotto-Walker] Modified Nov 2026 - see UPSTREAM.md (GPL-2.0 2(a) change notice). -->
 <package format="3">
   <name>point_lio</name>
   <version>0.0.0</version>
@@ -22,13 +23,15 @@
   <depend>rclcpp</depend> <!-- roscpp in ROS1 is replaced by rclcpp in ROS2 -->
   <depend>rclpy</depend>  <!-- rospy is replaced by rclpy in ROS2 -->
   <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>std_srvs</depend>
   <depend>geometry_msgs</depend>
   <depend>nav_msgs</depend>
   <depend>tf2_ros</depend> <!-- tf in ROS1 is replaced by tf2 in ROS2 -->
   <depend>pcl_ros</depend> <!-- For PCL support -->
   <depend>pcl_conversions</depend> <!-- For PCL support -->
   <depend>visualization_msgs</depend> <!-- For visualization_msgs support -->
-  <!-- <depend>livox_ros_driver2</depend> -->
+  <depend>livox_ros_driver2</depend>
 
   <!-- test_depend remains the same, but make sure the testing tools you use are compatible with ROS2 -->
   <test_depend>ament_lint_auto</test_depend>

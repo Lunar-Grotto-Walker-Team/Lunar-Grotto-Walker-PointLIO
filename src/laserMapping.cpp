@@ -1,4 +1,6 @@
+// [Lunar-Grotto-Walker] Modified Nov 2026 - see UPSTREAM.md (GPL-2.0 2(a) change notice).
 #include <omp.h>
+#include <atomic>
 #include <mutex>
 #include <cmath>
 #include <thread>
@@ -19,9 +21,11 @@
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <std_msgs/msg/bool.hpp>
+#include <std_srvs/srv/empty.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include <geometry_msgs/msg/vector3.hpp>
-// #include <livox_ros_driver2/msg/custom_msg.hpp>
+#include <livox_ros_driver2/msg/custom_msg.hpp>
 
 #include "parameters.h"
 #include "Estimator.h"
@@ -77,6 +81,25 @@ nav_msgs::msg::Odometry odomAftMapped;
 geometry_msgs::msg::PoseStamped msg_body_pose;
 
 auto logger = rclcpp::get_logger("laserMapping");
+
+// 2026-11-19: start gate.  With wait_for_start the node comes up warm (map,
+// DDS, filters all allocated) but drops every lidar/IMU sample until
+// /start_mapping, so the map origin is the pose where the operator placed
+// the robot instead of wherever it happened to be during warm-up.
+bool wait_for_start = false;
+std::atomic<bool> mapping_started{false};
+
+inline bool gated_by_start() {
+    if (!wait_for_start || mapping_started.load()) return false;
+    static auto last_warn =
+        std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_warn > std::chrono::seconds(5)) {
+        RCLCPP_INFO(logger, "waiting for /start_mapping (lidar/imu dropped)");
+        last_warn = now;
+    }
+    return true;
+}
 
 void SigHandle(int sig) {
     flg_exit = true;
@@ -198,6 +221,7 @@ void lasermap_fov_segment() {
 }
 
 void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
+    if (gated_by_start()) return;
     mtx_buffer.lock();
     scan_count++;
     double preprocess_start_time = omp_get_wtime();
@@ -266,76 +290,78 @@ void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
     sig_buffer.notify_all();
 }
 
-// void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::SharedPtr msg) {
-//     mtx_buffer.lock();
-//     double preprocess_start_time = omp_get_wtime();
-//     scan_count++;
-//     if (get_time_sec(msg->header.stamp) < last_timestamp_lidar) {
-//         RCLCPP_ERROR(logger, "lidar loop back, clear buffer");
+void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::SharedPtr msg) {
+    if (gated_by_start()) return;
+    mtx_buffer.lock();
+    double preprocess_start_time = omp_get_wtime();
+    scan_count++;
+    if (get_time_sec(msg->header.stamp) < last_timestamp_lidar) {
+        RCLCPP_ERROR(logger, "lidar loop back, clear buffer");
 
-//         mtx_buffer.unlock();
-//         sig_buffer.notify_all();
-//         return;
-//     }
+        mtx_buffer.unlock();
+        sig_buffer.notify_all();
+        return;
+    }
 
-//     last_timestamp_lidar = get_time_sec(msg->header.stamp);
+    last_timestamp_lidar = get_time_sec(msg->header.stamp);
 
-//     PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
-//     PointCloudXYZI::Ptr ptr_div(new PointCloudXYZI());
-//     p_pre->process(msg, ptr);
-//     double time_div = get_time_sec(msg->header.stamp);
-//     if (cut_frame) {
-//         sort(ptr->points.begin(), ptr->points.end(), time_list);
+    PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
+    PointCloudXYZI::Ptr ptr_div(new PointCloudXYZI());
+    p_pre->process(msg, ptr);
+    double time_div = get_time_sec(msg->header.stamp);
+    if (cut_frame) {
+        sort(ptr->points.begin(), ptr->points.end(), time_list);
 
-//         for (int i = 0; i < ptr->size(); i++) {
-//             ptr_div->push_back(ptr->points[i]);
-//             if (ptr->points[i].curvature / double(1000) + get_time_sec(msg->header.stamp) - time_div >
-//                 cut_frame_time_interval) {
-//                 if (ptr_div->size() < 1) continue;
-//                 PointCloudXYZI::Ptr ptr_div_i(new PointCloudXYZI());
-//                 // cout << "ptr div num:" << ptr_div->size() << endl;
-//                 *ptr_div_i = *ptr_div;
-//                 // cout << "ptr div i num:" << ptr_div_i->size() << endl;
-//                 lidar_buffer.push_back(ptr_div_i);
-//                 time_buffer.push_back(time_div);
-//                 time_div += ptr->points[i].curvature / double(1000);
-//                 ptr_div->clear();
-//             }
-//         }
-//         if (!ptr_div->empty()) {
-//             lidar_buffer.push_back(ptr_div);
-//             // ptr_div->clear();
-//             time_buffer.push_back(time_div);
-//         }
-//     } else if (con_frame) {
-//         if (frame_ct == 0) {
-//             time_con = last_timestamp_lidar; //get_time_sec(msg->header.stamp);
-//         }
-//         if (frame_ct < con_frame_num) {
-//             for (int i = 0; i < ptr->size(); i++) {
-//                 ptr->points[i].curvature += (last_timestamp_lidar - time_con) * 1000;
-//                 ptr_con->push_back(ptr->points[i]);
-//             }
-//             frame_ct++;
-//         } else {
-//             PointCloudXYZI::Ptr ptr_con_i(new PointCloudXYZI());
-//             *ptr_con_i = *ptr_con;
-//             double time_con_i = time_con;
-//             lidar_buffer.push_back(ptr_con_i);
-//             time_buffer.push_back(time_con_i);
-//             ptr_con->clear();
-//             frame_ct = 0;
-//         }
-//     } else {
-//         lidar_buffer.emplace_back(ptr);
-//         time_buffer.emplace_back(get_time_sec(msg->header.stamp));
-//     }
-//     s_plot11[scan_count] = omp_get_wtime() - preprocess_start_time;
-//     mtx_buffer.unlock();
-//     sig_buffer.notify_all();
-// }
+        for (int i = 0; i < ptr->size(); i++) {
+            ptr_div->push_back(ptr->points[i]);
+            if (ptr->points[i].curvature / double(1000) + get_time_sec(msg->header.stamp) - time_div >
+                cut_frame_time_interval) {
+                if (ptr_div->size() < 1) continue;
+                PointCloudXYZI::Ptr ptr_div_i(new PointCloudXYZI());
+                // cout << "ptr div num:" << ptr_div->size() << endl;
+                *ptr_div_i = *ptr_div;
+                // cout << "ptr div i num:" << ptr_div_i->size() << endl;
+                lidar_buffer.push_back(ptr_div_i);
+                time_buffer.push_back(time_div);
+                time_div += ptr->points[i].curvature / double(1000);
+                ptr_div->clear();
+            }
+        }
+        if (!ptr_div->empty()) {
+            lidar_buffer.push_back(ptr_div);
+            // ptr_div->clear();
+            time_buffer.push_back(time_div);
+        }
+    } else if (con_frame) {
+        if (frame_ct == 0) {
+            time_con = last_timestamp_lidar; //get_time_sec(msg->header.stamp);
+        }
+        if (frame_ct < con_frame_num) {
+            for (int i = 0; i < ptr->size(); i++) {
+                ptr->points[i].curvature += (last_timestamp_lidar - time_con) * 1000;
+                ptr_con->push_back(ptr->points[i]);
+            }
+            frame_ct++;
+        } else {
+            PointCloudXYZI::Ptr ptr_con_i(new PointCloudXYZI());
+            *ptr_con_i = *ptr_con;
+            double time_con_i = time_con;
+            lidar_buffer.push_back(ptr_con_i);
+            time_buffer.push_back(time_con_i);
+            ptr_con->clear();
+            frame_ct = 0;
+        }
+    } else {
+        lidar_buffer.emplace_back(ptr);
+        time_buffer.emplace_back(get_time_sec(msg->header.stamp));
+    }
+    s_plot11[scan_count] = omp_get_wtime() - preprocess_start_time;
+    mtx_buffer.unlock();
+    sig_buffer.notify_all();
+}
 
 void imu_cbk(const sensor_msgs::msg::Imu::SharedPtr msg_in) {
+    if (gated_by_start()) return;
     publish_count++;
     sensor_msgs::msg::Imu::SharedPtr msg(new sensor_msgs::msg::Imu(*msg_in));
 
@@ -713,6 +739,16 @@ int main(int argc, char **argv) {
     rclcpp::init(argc, argv);
     auto nh = std::make_shared<rclcpp::Node>("laserMapping");
     readParameters(nh);
+    wait_for_start = nh->declare_parameter<bool>("wait_for_start", false);
+    auto start_mapping_srv = nh->create_service<std_srvs::srv::Empty>(
+            "/start_mapping",
+            [](const std::shared_ptr<std_srvs::srv::Empty::Request>,
+               std::shared_ptr<std_srvs::srv::Empty::Response>) {
+                mapping_started.store(true);
+                RCLCPP_INFO(logger, "mapping started");
+            });
+    RCLCPP_INFO(logger, "start gate: %s",
+                wait_for_start ? "waiting for /start_mapping" : "disabled");
     cout << "lidar_type: " << lidar_type << endl;
 
     path.header.stamp = get_ros_time(lidar_end_time);
@@ -774,13 +810,25 @@ int main(int argc, char **argv) {
 
     /*** ROS subscribe initialization ***/
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_pcl;
-    // rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr sub_pcl_livox_;
-    // if (p_pre->lidar_type == AVIA) {
-    //     sub_pcl_livox_ = nh->create_subscription<livox_ros_driver2::msg::CustomMsg>(lid_topic, 20, livox_pcl_cbk);
-    // } else {
-    sub_pcl = nh->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, rclcpp::SensorDataQoS(), standard_pcl_cbk);
-    // }
+    rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr sub_pcl_livox_;
+    if (p_pre->lidar_type == AVIA) {
+        sub_pcl_livox_ = nh->create_subscription<livox_ros_driver2::msg::CustomMsg>(lid_topic, 20, livox_pcl_cbk);
+    } else {
+        sub_pcl = nh->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, rclcpp::SensorDataQoS(), standard_pcl_cbk);
+    }
     auto sub_imu = nh->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 200000, imu_cbk);
+
+    // Manipulation mode: while the arm is deployed the near field in front of
+    // the dog is dominated by the arm itself, so a larger envelope is dropped
+    // (see Preprocess::set_manip_box).  Whoever drives the arm -- the BT, or a
+    // manual `ros2 topic pub` -- publishes std_msgs/Bool on this topic.
+    // The envelope releases itself after preprocess.manip_timeout_s without a
+    // refresh, so a stuck publisher cannot leave the robot blind up close.
+    auto sub_manip = nh->create_subscription<std_msgs::msg::Bool>(
+            manipulation_topic, 10,
+            [](const std_msgs::msg::Bool::SharedPtr msg) {
+                p_pre->set_manip_active(msg->data);
+            });
 
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFullRes;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFullRes_body;
