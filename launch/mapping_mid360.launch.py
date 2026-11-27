@@ -1,3 +1,4 @@
+# [Lunar-Grotto-Walker] Modified Nov 2026 - see UPSTREAM.md (GPL-2.0 2(a) change notice).
 from launch import LaunchDescription
 from launch.actions import GroupAction, DeclareLaunchArgument
 from launch.conditions import IfCondition
@@ -12,6 +13,13 @@ def generate_launch_description():
         'rviz', default_value='true',
         description='Flag to launch RViz.')
 
+    # 2026-11-19: keep the node warm but drop lidar/IMU until /start_mapping.
+    # Must be declared here or the argument is silently dropped when the
+    # top-level launch forwards it.
+    wait_for_start_arg = DeclareLaunchArgument(
+        'wait_for_start', default_value='false',
+        description='Drop lidar/IMU until /start_mapping (std_srvs/Empty).')
+
     # Node parameters, including those from the YAML configuration file
     laser_mapping_params = [
         PathJoinSubstitution([
@@ -23,12 +31,12 @@ def generate_launch_description():
             'prop_at_freq_of_imu': True,
             'check_satu': True,
             'init_map_size': 10,
-            'point_filter_num': 3,  # Options: 1, 3
             'space_down_sample': True,
-            'filter_size_surf': 0.5,  # Options: 0.5, 0.3, 0.2, 0.15, 0.1
-            'filter_size_map': 0.5,  # Options: 0.5, 0.3, 0.15, 0.1
+            # filter_size_surf / filter_size_map / point_filter_num 已移入 config/mid360.yaml。
+            # 这个 dict 会被转成排在 yaml 之后的 --params-file,重复写在这里会静默夺权。
             'cube_side_length': 1000.0,  # Option: 1000
             'runtime_pos_log_enable': False,  # Option: True
+            'wait_for_start': LaunchConfiguration('wait_for_start'),
         }
     ]
 
@@ -43,6 +51,8 @@ def generate_launch_description():
     )
 
     # Conditional RViz node launch
+
+
     rviz_node = Node(
         package='rviz2',
         executable='rviz2',
@@ -58,6 +68,7 @@ def generate_launch_description():
     # Assemble the launch description
     ld = LaunchDescription([
         rviz_arg,
+        wait_for_start_arg,
         laser_mapping_node,
         GroupAction(
             actions=[rviz_node],
